@@ -1,17 +1,20 @@
 #include <driver/gpio.h>
 #include <driver/spi_master.h>
-#include <esp_task_wdt.h>
 #include <esp_log.h>
+#include <esp_task_wdt.h>
 #include <esp_timer.h>
+#include <math.h>
+
+#include "colors.h"
 
 #define khz(__khz__) (__khz__ * 1000)
 #define mhz(__mhz__) (__mhz__ * khz(1000))
-#define array_size(__ARRAY__) (sizeof(__ARRAY__)/sizeof(__ARRAY__[0]))
+#define array_size(__ARRAY__) (sizeof(__ARRAY__) / sizeof(__ARRAY__[0]))
 #define sleep_ms(__us__) (vTaskDelay(__us__ / portTICK_PERIOD_MS))
 
 #define GC9A01A_ADDR 0x20
 
-#define SPI_BUS_PIN_MISO GPIO_NUM_12 // Not used
+#define SPI_BUS_PIN_MISO GPIO_NUM_12  // Not used
 #define SPI_BUS_PIN_CS GPIO_NUM_15
 #define SCREEN_PIN_DC GPIO_NUM_2
 #define SPI_BUS_PIN_MOSI GPIO_NUM_13
@@ -101,24 +104,24 @@
 
 // Sequence init extracted from internet, not sure what this seq means.
 static const uint8_t screen_init_seq[] = {
-    GC9A01A_INREGEN2, 0, // 
-    0xEB, 1, 0x14,                       // ?
-    GC9A01A_INREGEN1, 0, //
-    GC9A01A_INREGEN2, 0, //
-    0xEB, 1, 0x14,  // ?
-    0x84, 1, 0x40,                                            // ?
-    0x85, 1, 0xFF,                                            // ?
-    0x86, 1, 0xFF,                                            // ?
-    0x87, 1, 0xFF,                                            // ?
-    0x88, 1, 0x0A,                                            // ?
-    0x89, 1, 0x21,                                            // ?
-    0x8A, 1, 0x00,                                            // ?
-    0x8B, 1, 0x80,                                            // ?
-    0x8C, 1, 0x01,                                            // ?
-    0x8D, 1, 0x01,                                            // ?
-    0x8E, 1, 0xFF,                                            // ?
-    0x8F, 1, 0xFF,                                            // ?
-    0xB6, 2, 0x00, 0x00,                                      // ?
+    GC9A01A_INREGEN2, 0,  //
+    0xEB, 1, 0x14,        // ?
+    GC9A01A_INREGEN1, 0,  //
+    GC9A01A_INREGEN2, 0,  //
+    0xEB, 1, 0x14,        // ?
+    0x84, 1, 0x40,        // ?
+    0x85, 1, 0xFF,        // ?
+    0x86, 1, 0xFF,        // ?
+    0x87, 1, 0xFF,        // ?
+    0x88, 1, 0x0A,        // ?
+    0x89, 1, 0x21,        // ?
+    0x8A, 1, 0x00,        // ?
+    0x8B, 1, 0x80,        // ?
+    0x8C, 1, 0x01,        // ?
+    0x8D, 1, 0x01,        // ?
+    0x8E, 1, 0xFF,        // ?
+    0x8F, 1, 0xFF,        // ?
+    0xB6, 2, 0x00, 0x00,  // ?
     GC9A01A_MADCTL, 1, MADCTL_MX | MADCTL_BGR, GC9A01A_COLMOD, 1, 0x05, 0x90, 4,
     0x08, 0x08, 0x08, 0x08,     // ?
     0xBD, 1, 0x06,              // ?
@@ -152,29 +155,32 @@ static const uint8_t screen_init_seq[] = {
     0x00                                                      // End of list
 };
 
-static void IRAM_ATTR __handle_data_command_pre_transmision(spi_transaction_t* trans) {
+static void IRAM_ATTR
+__handle_data_command_pre_transmision(spi_transaction_t* trans) {
   int dc = (int)trans->user;
   gpio_set_level(SCREEN_PIN_DC, dc);
 }
+
+static const char* TAG = "main";
+static spi_host_device_t spi_bus = SPI2_HOST;
+static spi_device_handle_t screen_dev_h;
+static const uint32_t screen_buffer_len = 240 * 240 * sizeof(uint16_t);
+static uint8_t* screen_buffer;
 
 static const spi_bus_config_t buscfg = {.miso_io_num = SPI_BUS_PIN_MISO,
                                         .mosi_io_num = SPI_BUS_PIN_MOSI,
                                         .sclk_io_num = SPI_BUS_PIN_CLK,
                                         .quadwp_io_num = -1,
                                         .quadhd_io_num = -1,
-                                        .max_transfer_sz = 16384};
+                                        .max_transfer_sz = 131072};
 
 static const spi_device_interface_config_t devcfg = {
     .clock_speed_hz = mhz(40),
     .mode = 0,
     .spics_io_num = SPI_BUS_PIN_CS,
-    .queue_size = 12,
+    .queue_size = 7,
     .pre_cb = __handle_data_command_pre_transmision,
 };
-
-static const char* TAG = "main";
-static spi_host_device_t spi_bus = SPI2_HOST;
-static spi_device_handle_t screen_dev_h;
 
 #define SPI_DATA 1
 #define SPI_COMMAND 0
@@ -182,29 +188,52 @@ static spi_device_handle_t screen_dev_h;
 static void spi_send_byte(const uint8_t data, const uint8_t data_command) {
   esp_err_t error;
   spi_transaction_t t;
-  memset(&t, 0, sizeof(t));
 
+  memset(&t, 0, sizeof(t));
   t.length = 8;
   t.tx_buffer = &data;
   t.user = (void*)(size_t)data_command;
-  error = spi_device_transmit(screen_dev_h, &t);
+  error = spi_device_polling_transmit(screen_dev_h, &t);
   assert(error == ESP_OK);
 }
 
 static void spi_send_word(const uint16_t data, const uint8_t data_command) {
   esp_err_t error;
   spi_transaction_t t;
-  memset(&t, 0, sizeof(t));
 
+  memset(&t, 0, sizeof(t));
   const uint16_t _lsb_data = (data >> 8) | (data << 8);
   t.length = 16;
   t.tx_buffer = &_lsb_data;
   t.user = (void*)(size_t)data_command;
-  error = spi_device_transmit(screen_dev_h, &t);
+  error = spi_device_polling_transmit(screen_dev_h, &t);
   assert(error == ESP_OK);
 }
 
-static IRAM_ATTR void fillScreen(uint16_t color) {
+static void spi_send_pixels(const uint8_t* data, const uint32_t data_length) {
+  esp_err_t error;
+  spi_transaction_t t;
+
+  memset(&t, 0, sizeof(t));
+  t.length = 8 * data_length;
+  t.tx_buffer = &data;
+  t.user = (void*)(size_t)1;
+  error = spi_device_polling_transmit(screen_dev_h, &t);
+  assert(error == ESP_OK);
+}
+
+static void fill_color(uint16_t color) {
+  memset(screen_buffer, 0x00, screen_buffer_len);
+  uint16_t* b = (uint16_t*)screen_buffer;
+
+  for (uint8_t x = 0; x < 240; x++) {
+    for (uint8_t y = 0; y < 240; y++) {
+      b[(x * 240) + y] = (color >> 8) | (color << 8);
+    }
+  }
+}
+
+static void render_buffer() {
   spi_device_acquire_bus(screen_dev_h, portMAX_DELAY);
   spi_send_byte(GC9A01A_CASET, SPI_COMMAND);
   spi_send_word(0, SPI_DATA);
@@ -213,16 +242,27 @@ static IRAM_ATTR void fillScreen(uint16_t color) {
   spi_send_word(0, SPI_DATA);
   spi_send_word(239, SPI_DATA);
   spi_send_byte(GC9A01A_RAMWR, SPI_COMMAND);
-  for (uint8_t x = 0; x < 240; x++) {
-    for (uint8_t y = 0; y < 240; y++) {
-      spi_send_word(color, SPI_DATA);
-    }
-  }
+  spi_send_pixels(screen_buffer, screen_buffer_len);
   spi_device_release_bus(screen_dev_h);
+}
+
+void render_with_timing(uint16_t color) {
+  uint32_t start = esp_timer_get_time() / 1000ULL;
+  fill_color(color);
+  render_buffer();
+  uint32_t end = esp_timer_get_time() / 1000ULL;
+  ESP_LOGI(TAG, "fgt = %dms", end - start);
 }
 
 void app_main() {
   esp_task_wdt_deinit();
+  screen_buffer = spi_bus_dma_memory_alloc(
+      SPI2_HOST, screen_buffer_len + (screen_buffer_len / 4), 0);
+  if (!screen_buffer) {
+    ESP_LOGE(TAG, "Error no enough memory for screen_buffer");
+    while (1) {
+    }
+  }
 
   gpio_config_t pin;
   pin.intr_type = GPIO_INTR_DISABLE;
@@ -266,22 +306,19 @@ void app_main() {
       sleep_ms(150);
     }
   }
-  sleep_ms(2000);
-
-  int freq;
-  spi_device_get_actual_freq(screen_dev_h, &freq);
-  ESP_LOGI(TAG, "Set screen to white");
-  uint32_t start = esp_timer_get_time() / 1000ULL;
-  fillScreen(GC9A01A_WHITE);
-  uint32_t end = esp_timer_get_time() / 1000ULL;
-  ESP_LOGI(TAG, "fill_screen_time = %dms at %d", end - start, freq);
-  fillScreen(GC9A01A_GREEN);
-  fillScreen(GC9A01A_YELLOW);
-  fillScreen(GC9A01A_BLUE);
-  fillScreen(GC9A01A_BLACK);
-
   ESP_LOGI(TAG, "done!");
+
   while (1) {
-    sleep_ms(100);
+    for (uint16_t h = 0; h < 360; h ++) {
+      color_hsv_t hsv = {
+        .h = h, .s = 1, .v = 1,
+      };
+      color_rgb_16bits_t bits = rgb_to_16bit(hsv_to_rgb(hsv));
+      uint16_t color_bits = *((uint16_t*)&bits);
+      render_with_timing(color_bits);
+      sleep_ms(30);
+    }
   }
+
+  free(screen_buffer);
 }
